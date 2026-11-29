@@ -4,6 +4,7 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QCheckBox,
     QFrame,
     QHBoxLayout,
@@ -11,6 +12,8 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
+    QMessageBox,
     QPushButton,
     QSpinBox,
     QTableWidget,
@@ -127,6 +130,9 @@ class MainWindow(QMainWindow):
 
         self.prepared = []
         self._gen = 0
+        self._renaming_row = -1
+        self._rename_done = False
+        self._updating_table = False
         self._scan_worker = None
         self._prepare_worker = None
         self._match_worker = None
@@ -225,9 +231,6 @@ class MainWindow(QMainWindow):
         row.setSpacing(10)
         self.keyword_edit = QLineEdit()
         self.keyword_edit.setObjectName("keyword")
-        self.keyword_edit.setPlaceholderText(
-            "输入关键词自动搜索，空格分隔多个词。例：xiao_lin 项目"
-        )
         self.keyword_edit.setEnabled(False)
         self.keyword_edit.textChanged.connect(lambda _: self.debounce.start())
         row.addWidget(self.keyword_edit, 1)
@@ -245,15 +248,14 @@ class MainWindow(QMainWindow):
         opts = QHBoxLayout()
         opts.setSpacing(16)
         self.semantic_cb = QCheckBox("启用语义重排")
-        self.semantic_cb.setChecked(True)
+        self.semantic_cb.setChecked(False)  # 默认不开启语义
         if not semantic.is_available():
-            self.semantic_cb.setChecked(False)
             self.semantic_cb.setEnabled(False)
             self.semantic_cb.setToolTip(f"fastembed 不可用：{semantic.get_load_error()}")
         self.semantic_cb.stateChanged.connect(lambda _: self.debounce.start())
         opts.addWidget(self.semantic_cb)
 
-        tip = QLabel("双击结果可直接打开文件夹")
+        tip = QLabel("双击结果打开文件夹；右键可重命名")
         tip.setObjectName("hint")
         opts.addStretch()
         opts.addWidget(tip)
@@ -266,6 +268,7 @@ class MainWindow(QMainWindow):
         self.result_table.setHorizontalHeaderLabels(["路径", "规则分", "语义分"])
         self.result_table.verticalHeader().setVisible(False)
         self.result_table.setShowGrid(False)
+        # 默认不可编辑，仅右键「重命名」时临时放开路径列
         self.result_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.result_table.setSelectionBehavior(
             QAbstractItemView.SelectionBehavior.SelectRows
@@ -274,7 +277,10 @@ class MainWindow(QMainWindow):
             QAbstractItemView.SelectionMode.SingleSelection
         )
         self.result_table.setAlternatingRowColors(False)
-        self.result_table.itemDoubleClicked.connect(self.open_item)
+        self.result_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.result_table.customContextMenuRequested.connect(self.show_context_menu)
+        self.result_table.itemDoubleClicked.connect(self.on_item_double_clicked)
+        self.result_table.itemChanged.connect(self.on_item_changed)
 
         hdr = self.result_table.horizontalHeader()
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
@@ -396,31 +402,41 @@ class MainWindow(QMainWindow):
 
         mono = QFont("Consolas")
         mono.setStyleHint(QFont.StyleHint.Monospace)
-        self.result_table.setRowCount(len(results))
-        for r, (rule_score, path, sem_score) in enumerate(results):
-            name_item = QTableWidgetItem(path)
-            name_item.setData(Qt.UserRole, path)
-            name_item.setToolTip(path)
-            self.result_table.setItem(r, 0, name_item)
+        self._updating_table = True
+        try:
+            self.result_table.setRowCount(len(results))
+            for r, (rule_score, path, sem_score) in enumerate(results):
+                name_item = QTableWidgetItem(path)
+                name_item.setData(Qt.UserRole, path)
+                name_item.setToolTip(path)
+                # 预先标记为可编辑，右键重命名时才会真正放开编辑触发
+                name_item.setFlags(
+                    Qt.ItemFlag.ItemIsEnabled
+                    | Qt.ItemFlag.ItemIsSelectable
+                    | Qt.ItemFlag.ItemIsEditable
+                )
+                self.result_table.setItem(r, 0, name_item)
 
-            rule_item = QTableWidgetItem(f"{rule_score:.0f}")
-            rule_item.setTextAlignment(
-                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-            )
-            rule_item.setForeground(QColor("#6b7280"))
-            self.result_table.setItem(r, 1, rule_item)
+                rule_item = QTableWidgetItem(f"{rule_score:.0f}")
+                rule_item.setTextAlignment(
+                    Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+                )
+                rule_item.setForeground(QColor("#6b7280"))
+                self.result_table.setItem(r, 1, rule_item)
 
-            if sem_score is None:
-                sem_item = QTableWidgetItem("—")
-                sem_item.setForeground(QColor("#9ca3af"))
-            else:
-                sem_item = QTableWidgetItem(f"{sem_score:.3f}")
-                sem_item.setForeground(QColor("#1d4ed8"))
-                sem_item.setFont(mono)
-            sem_item.setTextAlignment(
-                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-            )
-            self.result_table.setItem(r, 2, sem_item)
+                if sem_score is None:
+                    sem_item = QTableWidgetItem("—")
+                    sem_item.setForeground(QColor("#9ca3af"))
+                else:
+                    sem_item = QTableWidgetItem(f"{sem_score:.3f}")
+                    sem_item.setForeground(QColor("#1d4ed8"))
+                    sem_item.setFont(mono)
+                sem_item.setTextAlignment(
+                    Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+                )
+                self.result_table.setItem(r, 2, sem_item)
+        finally:
+            self._updating_table = False
 
     def open_item(self, item):
         row = item.row()
@@ -430,3 +446,217 @@ class MainWindow(QMainWindow):
         path = path_item.data(Qt.UserRole)
         if path and os.path.isdir(path):
             os.startfile(path)
+
+    # ---------- 双击 / 右键 ----------
+    def on_item_double_clicked(self, item):
+        # 正在重命名时不要误触发打开
+        if item.column() == 0 and self._renaming_row == item.row():
+            return
+        self.open_item(item)
+
+    def show_context_menu(self, pos):
+        item = self.result_table.itemAt(pos)
+        if not item:
+            return
+        row = item.row()
+        path_item = self.result_table.item(row, 0)
+        if not path_item:
+            return
+        path = path_item.data(Qt.UserRole)
+        if not path:
+            return
+
+        menu = QMenu(self)
+        rename_act = menu.addAction("重命名")
+        chosen = menu.exec(self.result_table.viewport().mapToGlobal(pos))
+        if chosen is rename_act:
+            self.begin_rename(row)
+
+    def begin_rename(self, row: int):
+        path_item = self.result_table.item(row, 0)
+        if not path_item:
+            return
+        path = path_item.data(Qt.UserRole)
+        if not path or not os.path.isdir(path):
+            return
+
+        self._renaming_row = row
+        self._rename_done = False
+        # 放开编辑触发：否则处于 NoEditTriggers 时 edit() 会被拒绝
+        self.result_table.setEditTriggers(
+            QAbstractItemView.EditTrigger.DoubleClicked
+            | QAbstractItemView.EditTrigger.EditKeyPressed
+            | QAbstractItemView.EditTrigger.AnyKeyPressed
+        )
+        self.result_table.setCurrentCell(row, 0)
+        # 用 edit() 打开编辑器；editItem() 在 flags 刚变更时容易失败
+        self.result_table.edit(self.result_table.model().index(row, 0))
+        editor = self._find_editor()
+        if editor is not None:
+            text = editor.text()
+            name = os.path.basename(path.rstrip("\\/")) or text
+            # 只选中文件夹名部分，方便直接整段替换
+            editor.setSelection(max(0, len(text) - len(name)), len(name))
+            # 直接接住回车：不依赖 delegate 的隐式 commitData，保证一定提交
+            try:
+                editor.returnPressed.connect(
+                    lambda e=editor: self._commit_editor(row, e)
+                )
+            except (RuntimeError, TypeError):
+                pass
+            editor.setFocus()
+
+    def _commit_editor(self, row: int, editor):
+        """回车提交：从这里统一写回单元格并触发重命名。"""
+        if self._rename_done or row != self._renaming_row:
+            return
+        try:
+            # 编辑器可能已被 delegate 提前销毁（真实按键时 delegate 也会提交一次）
+            new_text = editor.text().strip()
+        except RuntimeError:
+            return
+        item = self.result_table.item(row, 0)
+        if item is None:
+            return
+        old_path = item.data(Qt.UserRole)
+        # 若 delegate 已经提交过同样的内容，这里就不会再有变化
+        self._updating_table = True
+        try:
+            item.setText(new_text)
+        finally:
+            self._updating_table = False
+        self._end_rename(item, old_path, new_text)
+
+    def _find_editor(self):
+        """找到表格当前打开的单元格编辑器。
+
+        不同 Qt 版本下编辑器对象名不一定叫 qt_edit，这里改用遍历子对象的方式，
+        并且不依赖 isVisible（编辑器可能尚未完成布局）。
+        """
+        candidates = list(self.result_table.viewport().children())
+        candidates += list(self.result_table.children())
+        for child in candidates:
+            if isinstance(child, QLineEdit):
+                return child
+        return None
+
+    def on_item_changed(self, item):
+        if self._updating_table or self._rename_done:
+            return
+        row = item.row()
+        if item.column() != 0 or row != self._renaming_row:
+            return
+        old_path = item.data(Qt.UserRole)
+        new_text = item.text().strip()
+        self._end_rename(item, old_path, new_text)
+
+    def _end_rename(self, item, old_path: str, new_text: str):
+        # 先上锁：setText 等操作会再次触发 itemChanged，必须屏蔽
+        self._rename_done = True
+        self._renaming_row = -1
+        # 主动收起编辑器并复原编辑触发，避免编辑态残留
+        editor = self._find_editor()
+        if editor is not None:
+            try:
+                editor.clearFocus()
+            except RuntimeError:
+                pass
+        self.result_table.setEditTriggers(
+            QAbstractItemView.EditTrigger.NoEditTriggers
+        )
+
+        if not old_path or not new_text:
+            self._updating_table = True
+            try:
+                item.setText(old_path or "")
+            finally:
+                self._updating_table = False
+            return
+
+        old_name = os.path.basename(old_path.rstrip("\\/"))
+        parent = os.path.dirname(old_path.rstrip("\\/"))
+        new_path = self._resolve_new_path(old_path, old_name, parent, new_text)
+
+        if new_path is None:
+            self._updating_table = True
+            try:
+                item.setText(old_path)
+            finally:
+                self._updating_table = False
+            return
+
+        self._apply_rename(item, old_path, new_path)
+
+    def _resolve_new_path(self, old_path, old_name, parent, new_text):
+        """把用户输入解析成目标路径；无法重命名则返回 None。"""
+        norm_old = os.path.normcase(os.path.normpath(old_path))
+
+        # 用户可能只改了名字，也可能粘了完整路径
+        if os.path.isabs(new_text):
+            target = os.path.normpath(new_text)
+        else:
+            if any(sep in new_text for sep in ("\\", "/")):
+                return None
+            if not self._valid_name(new_text):
+                return None
+            target = os.path.join(parent, new_text)
+
+        norm_new = os.path.normcase(os.path.normpath(target))
+        if norm_new == norm_old:
+            return None  # 名字没变（纯大小写变化在 Windows 上视为同名）
+        if os.path.exists(target):
+            return None  # 目标已存在，避免覆盖
+        if not self._valid_name(os.path.basename(target)):
+            return None
+        return target
+
+    @staticmethod
+    def _valid_name(name: str) -> bool:
+        if not name or name in (".", ".."):
+            return False
+        if any(c in name for c in '\\/:*?"<>|'):
+            return False
+        return not name.endswith((" ", "."))
+
+    def _apply_rename(self, item, old_path, new_path):
+        try:
+            os.rename(old_path, new_path)
+        except OSError as e:
+            self._updating_table = True
+            try:
+                item.setText(old_path)
+            finally:
+                self._updating_table = False
+            QMessageBox.warning(self, "重命名失败", f"{e}\n\n{old_path}")
+            return
+        # 写回表格时抑制 itemChanged，避免再次触发重命名
+        self._updating_table = True
+        try:
+            item.setText(new_path)
+            item.setData(Qt.UserRole, new_path)
+            item.setToolTip(new_path)
+        finally:
+            self._updating_table = False
+
+    # ---------- 退出确认 ----------
+    def closeEvent(self, event):
+        reply = QMessageBox.question(
+            self,
+            "确认退出",
+            "确定要退出 FolderScout 吗？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            event.ignore()
+            return
+        self._stop_workers()
+        event.accept()
+
+    def _stop_workers(self):
+        if self._scan_worker is not None and self._scan_worker.isRunning():
+            self._scan_worker.stop()
+            self._scan_worker.wait(3000)
+        for w in (self._match_worker, self._prepare_worker, self._warmup_worker):
+            if w is not None and w.isRunning():
+                w.wait(3000)

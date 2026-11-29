@@ -23,7 +23,12 @@ def scan_folders(
     should_stop: Optional[Callable[[], bool]] = None,
     progress_every: int = 2000,
 ) -> List[str]:
-    paths: List[str] = [root]
+    """扫描 root 下所有目录，只返回「直接包含文件」的目录。
+
+    只要某目录下直接有文件，就收集该目录并停止向下递归——即只保留
+    最后一层含文件的目录，不再返回它的上级，也不返回它的子目录。
+    """
+    paths: List[str] = []
     stack: List[str] = [root]
     count = 0
     while stack:
@@ -31,20 +36,27 @@ def scan_folders(
             break
         cur = stack.pop()
         try:
+            has_file = False
+            subdirs: List[str] = []
             with os.scandir(cur) as it:
                 for entry in it:
                     try:
-                        if not entry.is_dir(follow_symlinks=False):
-                            continue
-                        if _is_reparse(entry):
-                            continue
-                        paths.append(entry.path)
-                        stack.append(entry.path)
-                        count += 1
-                        if on_progress and count % progress_every == 0:
-                            on_progress(len(paths))
+                        if entry.is_dir(follow_symlinks=False):
+                            if _is_reparse(entry):
+                                continue
+                            subdirs.append(entry.path)
+                        else:
+                            has_file = True
                     except OSError:
                         continue
+            count += 1
+            if on_progress and count % progress_every == 0:
+                on_progress(len(paths))
+            if has_file:
+                # 命中：收下本目录，不再下探它的子目录
+                paths.append(cur)
+            else:
+                stack.extend(subdirs)
         except OSError:
             continue
     if on_progress:
