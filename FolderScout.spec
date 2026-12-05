@@ -5,10 +5,46 @@ from PyInstaller.utils.hooks import collect_all
 
 fastembed_datas, fastembed_binaries, fastembed_hidden = collect_all('fastembed')
 onnx_datas, onnx_binaries, onnx_hidden = collect_all('onnxruntime')
+cv_datas, cv_binaries, cv_hidden = collect_all('cv2')
+# PyAV 自带 ffmpeg 动态库（libavcodec 等），用于快速抽帧
+av_datas, av_binaries, av_hidden = collect_all('av')
 
-datas = fastembed_datas + onnx_datas
-binaries = fastembed_binaries + onnx_binaries
-hiddenimports = ['rapidfuzz', 'folder_scout'] + fastembed_hidden + onnx_hidden
+# OpenCV 自带的 CUDA / 示例数据等用不到，剔除可省下大量体积
+_CV_SKIP = ('cuda', 'aruco', 'barcode', 'ccm', 'gapi', 'java', 'js')
+cv_datas = [d for d in cv_datas if not any(part in d[1].lower() for part in _CV_SKIP)]
+cv_binaries = [b for b in cv_binaries if not any(part in b[1].lower() for part in _CV_SKIP)]
+
+datas = fastembed_datas + onnx_datas + cv_datas + av_datas
+binaries = fastembed_binaries + onnx_binaries + cv_binaries + av_binaries
+hiddenimports = (
+    ['rapidfuzz', 'folder_scout']
+    + fastembed_hidden + onnx_hidden + cv_hidden + av_hidden
+)
+
+# ---- CUDA / cuDNN（GPU 推理）----
+# 由 onnxruntime-gpu[cuda,cudnn] 提供的 nvidia-* 包，DLL 在 nvidia/<pkg>/bin 下。
+# 打包时统一放到 _internal/nvidia/<pkg>/bin，运行时由 face.prepare_cuda_dll_paths()
+# 通过 add_dll_directory 登记。缺少这些库时程序会自动回落到 CPU。
+_nvidia_bin_dirs = []
+try:
+    import site as _site
+
+    for _root in _site.getsitepackages():
+        _nv = os.path.join(_root, 'nvidia')
+        if os.path.isdir(_nv):
+            for _sub in sorted(os.listdir(_nv)):
+                _b = os.path.join(_nv, _sub, 'bin')
+                if os.path.isdir(_b):
+                    _nvidia_bin_dirs.append((_b, _sub))
+except Exception:
+    pass
+
+for _src_bin, _sub in _nvidia_bin_dirs:
+    for _fn in os.listdir(_src_bin):
+        if _fn.lower().endswith('.dll'):
+            binaries.append(
+                (os.path.join(_src_bin, _fn), os.path.join('nvidia', _sub, 'bin'))
+            )
 
 # 打包项目根目录的 models/，运行时以 local_files_only 方式离线加载。
 # 只收 fastembed 实际要用的 ONNX 快照：safetensors / pytorch_model.bin 等

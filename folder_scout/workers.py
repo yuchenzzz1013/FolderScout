@@ -2,7 +2,7 @@ from typing import List
 
 from PySide6.QtCore import QThread, Signal
 
-from . import semantic
+from . import face_index, semantic
 from .matcher import PreparedPath, prepare_paths, top_k
 from .scanner import scan_folders
 
@@ -60,11 +60,20 @@ class PrepareWorker(QThread):
 class WarmupWorker(QThread):
     done = Signal(bool, str)
 
+    def __init__(self, with_face: bool = True):
+        super().__init__()
+        self.with_face = with_face
+
     def run(self):
         try:
             semantic.warmup()
             ok = semantic.is_ready()
-            self.done.emit(ok, "" if ok else (semantic.get_load_error() or "未知错误"))
+            err = "" if ok else (semantic.get_load_error() or "未知错误")
+            if self.with_face and face_index.is_present():
+                from . import face as face_mod
+
+                face_mod.warmup()
+            self.done.emit(ok, err)
         except Exception as e:
             self.done.emit(False, str(e))
 
@@ -107,3 +116,101 @@ class MatchWorker(QThread):
                 self.done.emit(self.gen, [(s, p.raw, None) for s, p in rules])
         except Exception:
             self.done.emit(self.gen, [])
+
+
+class FaceIndexWorker(QThread):
+    """视频模式：扫描各文件夹内的视频 -> 抽帧提特征 -> 建索引。"""
+
+    progress = Signal(int, int, str)  # (cur, total, 阶段说明)
+    done = Signal(list, object)  # (folders, matrix)
+    error = Signal(str)
+
+    def __init__(self, roots, cache_dir: str):
+        super().__init__()
+        self.roots = [roots] if isinstance(roots, str) else list(roots)
+        self.cache_dir = cache_dir
+        self._stop = False
+
+    def stop(self):
+        self._stop = True
+
+    def run(self):
+        try:
+            items = []
+            for root in self.roots:
+                if self._stop:
+                    break
+
+                def _on_progress(n, _items=items):
+                    self.progress.emit(len(_items), 0, "正在查找视频")
+
+                found = face_index.scan_video_folders(
+                    root,
+                    on_progress=_on_progress,
+                    should_stop=lambda: self._stop,
+                )
+                items.extend(found)
+
+            if self._stop:
+                self.done.emit([], None)
+                return
+
+            if not items:
+                self.done.emit([], None)
+                return
+
+            self.progress.emit(
+                0, len(items), f"正在抽取视频帧特征（共 {len(items)} 个文件夹）"
+            )
+            folders, mat = face_index.build_embeddings(
+                items,
+                self.cache_dir,
+                on_progress=lambda c, t: self.progress.emit(c, t, "正在抽取视频帧特征"),
+                should_stop=lambda: self._stop,
+            )
+            self.done.emit(folders, mat)
+        except Exception as e:
+            self.error.emit(str(e))
+
+
+class FaceMatchWorker(QThread):
+    """图片模式：查询图 -> 特征 -> 与索引比对排序。"""
+
+    done = Signal(int, list)  # (generation, [(相似度, 路径)])
+    error = Signal(str)
+
+    def __init__(
+        self,
+        gen: int,
+        image_path: str,
+        folders: List[str],
+        mat,
+        topn: int,
+        min_sim: float = face_index.DEFAULT_MIN_SIM,
+    ):
+        super().__init__()
+        self.gen = gen
+        self.image_path = image_path
+        self.folders = folders
+        self.mat = mat
+        self.topn = topn
+        self.min_sim = min_sim
+
+    def run(self):
+        try:
+            from . import face as face_mod
+
+            # 图片走单张检测；mp4 走抽帧 + 多帧聚合
+            vec = face_mod.media_to_embedding(self.image_path)
+            if vec is None:
+                if face_mod.is_video(self.image_path):
+                    self.error.emit("这段视频里没有检测到人脸")
+                else:
+                    self.error.emit("这张图片里没有检测到人脸")
+                return
+            res = face_index.search(
+                vec, self.folders, self.mat, self.topn, min_sim=self.min_sim
+            )
+            self.done.emit(self.gen, res)
+        except Exception as e:
+            self.error.emit(str(e))

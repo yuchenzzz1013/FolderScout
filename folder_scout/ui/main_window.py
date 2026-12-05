@@ -1,11 +1,13 @@
 import os
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QCheckBox,
+    QDoubleSpinBox,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QHeaderView,
@@ -18,15 +20,76 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QTableWidget,
     QTableWidgetItem,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
-
-from .. import semantic
+from .. import face_index, semantic
 from ..scanner import list_drives
-from ..workers import MatchWorker, PrepareWorker, ScanWorker, WarmupWorker
+from ..workers import (
+    FaceIndexWorker,
+    FaceMatchWorker,
+    MatchWorker,
+    PrepareWorker,
+    ScanWorker,
+    WarmupWorker,
+)
 
 DEFAULT_TOP_N = 5
+
+# 查询时接受的视频扩展名
+QUERY_VIDEO_EXTS = (".mp4",)
+
+
+def _first_video_from_urls(mime) -> str:
+    """从拖拽数据里取出第一个视频文件路径，没有则返回空串。"""
+    if not mime.hasUrls():
+        return ""
+    for u in mime.urls():
+        p = u.toLocalFile()
+        if p and os.path.splitext(p)[1].lower() in QUERY_VIDEO_EXTS:
+            return p
+    return ""
+
+
+class DropVideoEdit(QLineEdit):
+    """只读输入框，但可以接收拖进来的视频文件。"""
+
+    videoDropped = Signal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAcceptDrops(True)
+
+    def _acceptable(self, e) -> bool:
+        if not e.mimeData().hasUrls():
+            return False
+        return any(
+            os.path.splitext(u.toLocalFile())[1].lower() in QUERY_VIDEO_EXTS
+            for u in e.mimeData().urls()
+            if u.toLocalFile()
+        )
+
+    def dragEnterEvent(self, e):
+        if self._acceptable(e):
+            e.acceptProposedAction()
+        else:
+            e.ignore()
+
+    def dragMoveEvent(self, e):
+        if self._acceptable(e):
+            e.acceptProposedAction()
+        else:
+            e.ignore()
+
+    def dropEvent(self, e):
+        path = _first_video_from_urls(e.mimeData())
+        if path:
+            e.acceptProposedAction()
+            self.videoDropped.emit(path)
+        else:
+            e.ignore()
+
 
 STYLE = """
 QMainWindow, QWidget#central { background: #ffffff; }
@@ -127,12 +190,19 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("FolderScout - 文件夹关键词匹配")
         self.resize(940, 640)
         self.setStyleSheet(STYLE)
+        # 整个窗口都接受视频拖拽，不必精确拖到输入框上
+        self.setAcceptDrops(True)
 
         self.prepared = []
         self._gen = 0
         self._renaming_row = -1
         self._rename_done = False
         self._updating_table = False
+        # 图片模式的状态
+        self.face_folders = []
+        self.face_matrix = None
+        self._face_index_worker = None
+        self._face_match_worker = None
         self._scan_worker = None
         self._prepare_worker = None
         self._match_worker = None
@@ -227,45 +297,121 @@ class MainWindow(QMainWindow):
         lay.setContentsMargins(14, 12, 14, 12)
         lay.setSpacing(8)
 
-        row = QHBoxLayout()
+        # 「关键词 / 图片」两种匹配方式
+        self.mode_tabs = QTabWidget()
+        self.mode_tabs.setObjectName("modeTabs")
+        self.mode_tabs.setDocumentMode(True)
+        self.mode_tabs.addTab(self._build_keyword_tab(), "关键词")
+        self.mode_tabs.addTab(self._build_image_tab(), "图片")
+        self.mode_tabs.currentChanged.connect(self.on_mode_changed)
+        lay.addWidget(self.mode_tabs)
+
+        opts = QHBoxLayout()
+        opts.setSpacing(16)
+        tip = QLabel("双击结果打开文件夹；右键可重命名")
+        tip.setObjectName("hint")
+        opts.addWidget(tip)
+        opts.addStretch()
+
+        opts.addWidget(QLabel("显示"))
+        self.topn_spin = QSpinBox()
+        self.topn_spin.setRange(1, 500)
+        self.topn_spin.setValue(DEFAULT_TOP_N)
+        self.topn_spin.setSuffix(" 条")
+        self.topn_spin.setFixedWidth(88)
+        self.topn_spin.valueChanged.connect(self.on_topn_changed)
+        opts.addWidget(self.topn_spin)
+        lay.addLayout(opts)
+        return card
+
+    def _build_keyword_tab(self) -> QWidget:
+        page = QWidget()
+        row = QHBoxLayout(page)
+        row.setContentsMargins(0, 10, 0, 0)
         row.setSpacing(10)
+
         self.keyword_edit = QLineEdit()
         self.keyword_edit.setObjectName("keyword")
         self.keyword_edit.setEnabled(False)
         self.keyword_edit.textChanged.connect(lambda _: self.debounce.start())
         row.addWidget(self.keyword_edit, 1)
 
-        row.addWidget(QLabel("显示"))
-        self.topn_spin = QSpinBox()
-        self.topn_spin.setRange(1, 500)
-        self.topn_spin.setValue(DEFAULT_TOP_N)
-        self.topn_spin.setSuffix(" 条")
-        self.topn_spin.setFixedWidth(88)
-        self.topn_spin.valueChanged.connect(lambda _: self.debounce.start())
-        row.addWidget(self.topn_spin)
-        lay.addLayout(row)
-
-        opts = QHBoxLayout()
-        opts.setSpacing(16)
         self.semantic_cb = QCheckBox("启用语义重排")
         self.semantic_cb.setChecked(False)  # 默认不开启语义
         if not semantic.is_available():
             self.semantic_cb.setEnabled(False)
             self.semantic_cb.setToolTip(f"fastembed 不可用：{semantic.get_load_error()}")
         self.semantic_cb.stateChanged.connect(lambda _: self.debounce.start())
-        opts.addWidget(self.semantic_cb)
+        row.addWidget(self.semantic_cb)
+        return page
 
-        tip = QLabel("双击结果打开文件夹；右键可重命名")
-        tip.setObjectName("hint")
+    def _build_image_tab(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 10, 0, 0)
+        lay.setSpacing(8)
+
+        row = QHBoxLayout()
+        row.setSpacing(10)
+
+        self.query_image_edit = DropVideoEdit()
+        self.query_image_edit.setObjectName("keyword")
+        self.query_image_edit.setReadOnly(True)
+        self.query_image_edit.setPlaceholderText("拖拽视频到此处，或点「选择视频…」")
+        self.query_image_edit.videoDropped.connect(self.on_video_dropped)
+        row.addWidget(self.query_image_edit, 1)
+
+        self.browse_btn = QPushButton("选择视频…")
+        self.browse_btn.clicked.connect(self.choose_query_image)
+        row.addWidget(self.browse_btn)
+
+        self.face_scan_btn = QPushButton("建立人脸索引")
+        self.face_scan_btn.setObjectName("primary")
+        self.face_scan_btn.setEnabled(False)
+        self.face_scan_btn.clicked.connect(self.start_face_index)
+        row.addWidget(self.face_scan_btn)
+        lay.addLayout(row)
+
+        opts = QHBoxLayout()
+        opts.setSpacing(8)
+        note = QLabel("索引来源：各文件夹内的视频")
+        note.setObjectName("hint")
+        opts.addWidget(note)
+
+        # GPU / CPU 状态
+        from .. import face as face_mod
+
+        gpu_txt = "GPU: 检测中…"
+        self.gpu_label = QLabel(gpu_txt)
+        self.gpu_label.setObjectName("hint")
+        self.gpu_label.setToolTip(
+            "CUDA 加速已启用" if face_mod.is_cuda_active() else "未启用 CUDA，使用 CPU 推理"
+        )
+        opts.addWidget(self.gpu_label)
         opts.addStretch()
-        opts.addWidget(tip)
+
+        opts.addWidget(QLabel("最低相似度"))
+        self.min_sim_spin = QDoubleSpinBox()
+        self.min_sim_spin.setObjectName("minSim")
+        self.min_sim_spin.setRange(0.0, 1.0)
+        self.min_sim_spin.setSingleStep(0.05)
+        self.min_sim_spin.setDecimals(2)
+        self.min_sim_spin.setValue(face_index.DEFAULT_MIN_SIM)
+        self.min_sim_spin.setFixedWidth(80)
+        self.min_sim_spin.setToolTip("低于该相似度的结果不显示；同一个人通常 > 0.5")
+        self.min_sim_spin.valueChanged.connect(self.on_min_sim_changed)
+        opts.addWidget(self.min_sim_spin)
         lay.addLayout(opts)
-        return card
+        return page
+
+    def on_min_sim_changed(self, _v):
+        if self.current_mode() == 1 and self.query_image_edit.text() and self.face_folders:
+            self.run_face_query()
 
     def _build_results(self) -> QTableWidget:
         self.result_table = QTableWidget(0, 3)
         self.result_table.setObjectName("results")
-        self.result_table.setHorizontalHeaderLabels(["路径", "规则分", "语义分"])
+        self._apply_result_headers(0)
         self.result_table.verticalHeader().setVisible(False)
         self.result_table.setShowGrid(False)
         # 默认不可编辑，仅右键「重命名」时临时放开路径列
@@ -293,8 +439,62 @@ class MainWindow(QMainWindow):
         self.result_table.setColumnWidth(2, 80)
         return self.result_table
 
+    def _apply_result_headers(self, mode: int):
+        if mode == 1:
+            self.result_table.setHorizontalHeaderLabels(["路径", "相似度", ""])
+            self.result_table.setColumnHidden(2, True)
+            self.result_table.setColumnWidth(1, 90)
+        else:
+            self.result_table.setHorizontalHeaderLabels(["路径", "规则分", "语义分"])
+            self.result_table.setColumnHidden(2, False)
+            self.result_table.setColumnWidth(1, 80)
+            self.result_table.setColumnWidth(2, 80)
+
+    def current_mode(self) -> int:
+        return self.mode_tabs.currentIndex()
+
+    def on_mode_changed(self, idx: int):
+        self._gen += 1  # 让正在跑的结果作废
+        self.result_table.setRowCount(0)
+        self._apply_result_headers(idx)
+        if idx == 1:
+            n = len(self.face_folders)
+            if n:
+                self.status_label.setText(f"图片模式就绪，已索引 {n} 个文件夹")
+            elif not face_index.is_present():
+                self.status_label.setText(
+                    "图片模式：未找到人脸模型（models/face/det_10g.onnx 与 w600k_r50.onnx）"
+                )
+            else:
+                self.status_label.setText("图片模式：请先选择磁盘并「建立人脸索引」")
+            if self.query_image_edit.text():
+                self.run_face_query()
+        else:
+            self.on_warmup_done(semantic.is_ready(), semantic.get_load_error() or "")
+
+    def on_topn_changed(self, _v):
+        if self.current_mode() == 1:
+            if self.query_image_edit.text() and self.face_folders:
+                self.run_face_query()
+        else:
+            self.debounce.start()
+
     # ---------- 事件 ----------
+    def _refresh_gpu_label(self):
+        from .. import face as face_mod
+
+        if face_mod.is_cuda_active():
+            self.gpu_label.setText("GPU: CUDA 加速")
+            self.gpu_label.setToolTip("已启用 CUDA 加速")
+        elif face_mod.is_ready():
+            self.gpu_label.setText("GPU: CPU")
+            self.gpu_label.setToolTip("CPU 推理（未检测到可用 CUDA）")
+        else:
+            self.gpu_label.setText("GPU: 未就绪")
+            self.gpu_label.setToolTip(face_mod.get_load_error() or "模型未加载")
+
     def on_warmup_done(self, ok, err):
+        self._refresh_gpu_label()
         if ok:
             self.status_label.setText("语义模型就绪。选择磁盘后点击「开始扫描」")
         else:
@@ -332,6 +532,8 @@ class MainWindow(QMainWindow):
     def stop_scan(self):
         if self._scan_worker:
             self._scan_worker.stop()
+        if self._face_index_worker:
+            self._face_index_worker.stop()
 
     def on_scan_progress(self, n):
         self.status_label.setText(f"正在扫描... 已发现 {n} 个文件夹")
@@ -351,9 +553,12 @@ class MainWindow(QMainWindow):
         self.prepared = prepared
         self.scan_btn.setEnabled(True)
         self.keyword_edit.setEnabled(True)
+        self.face_scan_btn.setEnabled(True)
         self.keyword_edit.setFocus()
         self.status_label.setText(f"就绪，共 {len(prepared)} 个文件夹，输入关键词开始搜索")
-        if self.keyword_edit.text().strip():
+        if self.current_mode() == 1:
+            self.start_face_index()
+        elif self.keyword_edit.text().strip():
             self.start_match()
 
     # ---------- 匹配 ----------
@@ -447,6 +652,159 @@ class MainWindow(QMainWindow):
         if path and os.path.isdir(path):
             os.startfile(path)
 
+    # ---------- 视频模式 ----------
+    def _cache_dir(self) -> str:
+        """人脸特征缓存目录，放在用户目录下，避免污染程序目录。"""
+        base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+        d = os.path.join(base, "FolderScout", "face_cache")
+        os.makedirs(d, exist_ok=True)
+        return d
+
+    def choose_query_image(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择要查询的视频",
+            "",
+            "视频 (*.mp4);;所有文件 (*.*)",
+        )
+        if not path:
+            return
+        self.accept_query_video(path)
+
+    def on_video_dropped(self, path: str):
+        """拖入视频后走同一套流程。"""
+        # 拖拽查询时自动切到视频页，省去手动点标签
+        if self.current_mode() != 1:
+            self.mode_tabs.setCurrentIndex(1)
+        self.accept_query_video(path)
+
+    def accept_query_video(self, path: str):
+        self.query_image_edit.setText(path)
+        if not self.face_folders:
+            self.status_label.setText(
+                "请先选择磁盘并点击「建立人脸索引」，再进行视频查询"
+            )
+            return
+        self.run_face_query()
+
+    def start_face_index(self):
+        roots = self.selected_drives()
+        if not roots:
+            self.status_label.setText("请先选择至少一个磁盘")
+            return
+        if not face_index.is_present():
+            self.status_label.setText(
+                "未找到人脸模型，请把 det_10g.onnx 与 w600k_r50.onnx 放到 models/face/"
+            )
+            return
+
+        self.face_folders = []
+        self.face_matrix = None
+        self.result_table.setRowCount(0)
+        self.face_scan_btn.setEnabled(False)
+        self.stop_btn.setEnabled(True)
+        self.status_label.setText(f"正在建立人脸索引：{'、'.join(roots)} ...")
+
+        self._face_index_worker = FaceIndexWorker(roots, self._cache_dir())
+        self._face_index_worker.progress.connect(self.on_face_index_progress)
+        self._face_index_worker.done.connect(self.on_face_index_done)
+        self._face_index_worker.error.connect(self.on_face_index_error)
+        self._face_index_worker.start()
+
+    def on_face_index_progress(self, cur, total, stage):
+        if total:
+            self.status_label.setText(f"{stage} {cur}/{total} ...")
+        else:
+            self.status_label.setText(f"{stage}：已找到 {cur} 个")
+
+    def on_face_index_error(self, msg):
+        self.face_scan_btn.setEnabled(True)
+        self.stop_btn.setEnabled(False)
+        self.status_label.setText(f"建立人脸索引失败：{msg}")
+
+    def on_face_index_done(self, folders, mat):
+        self.face_scan_btn.setEnabled(True)
+        self.stop_btn.setEnabled(False)
+        self.face_folders = list(folders)
+        self.face_matrix = mat
+        if not self.face_folders:
+            self.status_label.setText(
+                "没有找到包含视频、且视频里能识别出人脸的文件夹"
+            )
+            return
+        self.status_label.setText(
+            f"人脸索引就绪，共 {len(self.face_folders)} 个文件夹。选择一张图片开始查询"
+        )
+        # 若已选过查询图，索引建好后自动查一次
+        if self.query_image_edit.text():
+            self.run_face_query()
+
+    def run_face_query(self):
+        path = self.query_image_edit.text().strip()
+        if not path or self.face_matrix is None or not self.face_folders:
+            return
+        self._gen += 1
+        gen = self._gen
+        self.status_label.setText("正在按人脸比对 ...")
+        self._face_match_worker = FaceMatchWorker(
+            gen,
+            path,
+            self.face_folders,
+            self.face_matrix,
+            self.topn_spin.value(),
+            min_sim=self.min_sim_spin.value(),
+        )
+        self._face_match_worker.done.connect(self.on_face_match_done)
+        self._face_match_worker.error.connect(
+            lambda m: self.status_label.setText(f"图片匹配失败：{m}")
+        )
+        self._face_match_worker.start()
+
+    def on_face_match_done(self, gen, results):
+        if gen != self._gen:
+            return
+        self._updating_table = True
+        try:
+            self.result_table.setRowCount(0)
+            if not results:
+                self.result_table.setRowCount(1)
+                msg = f"没有相似度高于 {self.min_sim_spin.value():.2f} 的文件夹，可调低「最低相似度」再试"
+                item = QTableWidgetItem(msg)
+                item.setForeground(QColor("#6b7280"))
+                self.result_table.setItem(0, 0, item)
+                self.result_table.setItem(0, 1, QTableWidgetItem(""))
+                self.status_label.setText(
+                    f"无匹配结果（索引共 {len(self.face_folders)} 个文件夹）"
+                )
+                return
+
+            mono = QFont("Consolas")
+            mono.setStyleHint(QFont.StyleHint.Monospace)
+            self.result_table.setRowCount(len(results))
+            for r, (sim, path) in enumerate(results):
+                name_item = QTableWidgetItem(path)
+                name_item.setData(Qt.UserRole, path)
+                name_item.setToolTip(path)
+                name_item.setFlags(
+                    Qt.ItemFlag.ItemIsEnabled
+                    | Qt.ItemFlag.ItemIsSelectable
+                    | Qt.ItemFlag.ItemIsEditable
+                )
+                self.result_table.setItem(r, 0, name_item)
+
+                sim_item = QTableWidgetItem(f"{sim:.3f}")
+                sim_item.setTextAlignment(
+                    Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+                )
+                sim_item.setForeground(QColor("#1d4ed8"))
+                sim_item.setFont(mono)
+                self.result_table.setItem(r, 1, sim_item)
+            self.status_label.setText(
+                f"找到 {len(results)} 个相似文件夹（共索引 {len(self.face_folders)} 个）"
+            )
+        finally:
+            self._updating_table = False
+
     # ---------- 双击 / 右键 ----------
     def on_item_double_clicked(self, item):
         # 正在重命名时不要误触发打开
@@ -532,11 +890,12 @@ class MainWindow(QMainWindow):
 
         不同 Qt 版本下编辑器对象名不一定叫 qt_edit，这里改用遍历子对象的方式，
         并且不依赖 isVisible（编辑器可能尚未完成布局）。
+        注意排除 DropVideoEdit（查询输入框也是 QLineEdit，但它不在表格里）。
         """
         candidates = list(self.result_table.viewport().children())
         candidates += list(self.result_table.children())
         for child in candidates:
-            if isinstance(child, QLineEdit):
+            if isinstance(child, QLineEdit) and not isinstance(child, DropVideoEdit):
                 return child
         return None
 
@@ -638,6 +997,37 @@ class MainWindow(QMainWindow):
         finally:
             self._updating_table = False
 
+    # ---------- 拖拽 ----------
+    def _drag_has_video(self, e) -> bool:
+        m = e.mimeData()
+        if not m.hasUrls():
+            return False
+        return any(
+            os.path.splitext(u.toLocalFile())[1].lower() in QUERY_VIDEO_EXTS
+            for u in m.urls()
+            if u.toLocalFile()
+        )
+
+    def dragEnterEvent(self, e):
+        if self._drag_has_video(e):
+            e.acceptProposedAction()
+        else:
+            e.ignore()
+
+    def dragMoveEvent(self, e):
+        if self._drag_has_video(e):
+            e.acceptProposedAction()
+        else:
+            e.ignore()
+
+    def dropEvent(self, e):
+        path = _first_video_from_urls(e.mimeData())
+        if path:
+            e.acceptProposedAction()
+            self.on_video_dropped(path)
+        else:
+            e.ignore()
+
     # ---------- 退出确认 ----------
     def closeEvent(self, event):
         reply = QMessageBox.question(
@@ -657,6 +1047,14 @@ class MainWindow(QMainWindow):
         if self._scan_worker is not None and self._scan_worker.isRunning():
             self._scan_worker.stop()
             self._scan_worker.wait(3000)
-        for w in (self._match_worker, self._prepare_worker, self._warmup_worker):
+        if self._face_index_worker is not None and self._face_index_worker.isRunning():
+            self._face_index_worker.stop()
+            self._face_index_worker.wait(3000)
+        for w in (
+            self._match_worker,
+            self._prepare_worker,
+            self._warmup_worker,
+            self._face_match_worker,
+        ):
             if w is not None and w.isRunning():
-                w.wait(3000)
+                w.wait(5000)
