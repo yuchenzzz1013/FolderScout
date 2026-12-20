@@ -22,6 +22,7 @@ def scan_folders(
     on_progress: Optional[Callable[[int], None]] = None,
     should_stop: Optional[Callable[[], bool]] = None,
     progress_every: int = 2000,
+    on_error: Optional[Callable[[str, OSError], None]] = None,
 ) -> List[str]:
     """扫描 root 下所有目录，只返回「直接包含文件」的目录。
 
@@ -57,7 +58,9 @@ def scan_folders(
                 paths.append(cur)
             else:
                 stack.extend(subdirs)
-        except OSError:
+        except OSError as exc:
+            if on_error:
+                on_error(cur, exc)
             continue
     if on_progress:
         on_progress(len(paths))

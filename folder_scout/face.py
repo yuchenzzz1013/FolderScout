@@ -9,7 +9,8 @@
 import os
 import sys
 import threading
-from typing import List, Optional, Tuple
+from dataclasses import dataclass
+from typing import Callable, Iterator, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -283,7 +284,9 @@ def _nms(dets: np.ndarray, thresh: float) -> List[int]:
 
 
 def detect(
-    img_bgr: np.ndarray, thresh: Optional[float] = None
+    img_bgr: np.ndarray,
+    thresh: Optional[float] = None,
+    sizes: Optional[Sequence[int]] = None,
 ) -> List[Tuple[np.ndarray, np.ndarray, float]]:
     """返回 [(bbox(4,), kps(5,2), score)]，按 score 降序。
 
@@ -297,7 +300,7 @@ def detect(
     t = DET_THRESH if thresh is None else thresh
 
     all_scores, all_boxes, all_kps = [], [], []
-    for size in DET_SIZES:
+    for size in (sizes if sizes is not None else DET_SIZES):
         s, b, k = _detect_at(img_bgr, size, t)
         if s.size:
             all_scores.append(s)
@@ -717,6 +720,370 @@ def video_frame_embeddings(
     return extract_batch(pending)
 
 
+# ---------------------------------------------------------------- 建库抽帧
+#
+# 「人脸数据库」与上面的即时搜索采用不同的取舍：建库可以慢，但每个视频
+# 应尽量留下一个可用的人脸。这里优先顺序查找「合格」人脸；如果检查到片尾
+# 都没有，则保留全片相对最好的「可用」人脸（宽松兜底）。仍然只入库 1 条。
+#
+# 两个档位不是随便放低所有门槛：先放宽置信度、侧脸、贴边和清晰度，让
+# 视频中真实存在但不够完美的脸也能参与检索；最后兜底只接受检测器在较低
+# 阈值下仍给出完整关键点的脸，并优先选择分数×尺寸×清晰度更高的候选。
+
+DATABASE_SAMPLE_FPS = 3.0
+# 建立数据库时多尺度检测：320 对特写/低清视频更稳，640 更容易检出小脸。
+DATABASE_DETECT_SIZES = (320, 640)
+DATABASE_DETECT_THRESH = 0.35
+
+QUALITY_PROFILES = {
+    "qualified": {
+        "min_confidence": 0.55,
+        "min_side": 40,
+        "margin_ratio": 0.004,
+        "aspect_min": 0.45,
+        "aspect_max": 1.40,
+        "min_eye": 12.0,
+        "max_roll": 35.0,
+        "nose_min": 0.18,
+        "nose_max": 0.82,
+        "nose_eye_min": 0.15,
+        "nose_eye_max": 1.20,
+        "mouth_nose_min": 0.15,
+        "mouth_nose_max": 1.25,
+        "min_sharpness": 15.0,
+    },
+    "usable": {
+        "min_confidence": 0.38,
+        "min_side": 28,
+        # 兜底允许贴边，只要求检测框和关键点在画面内有意义。
+        "margin_ratio": 0.0,
+        "aspect_min": 0.35,
+        "aspect_max": 1.65,
+        "min_eye": 8.0,
+        "max_roll": 55.0,
+        "nose_min": 0.05,
+        "nose_max": 0.95,
+        "nose_eye_min": 0.0,
+        "nose_eye_max": 1.50,
+        "mouth_nose_min": 0.0,
+        "mouth_nose_max": 1.60,
+        "min_sharpness": 3.0,
+    },
+}
+
+# 兼容旧调用 / 文档的「优先合格」门槛。
+QUALITY_MIN_CONFIDENCE = QUALITY_PROFILES["qualified"]["min_confidence"]
+QUALITY_MIN_SIDE = QUALITY_PROFILES["qualified"]["min_side"]
+QUALITY_MIN_SHARPNESS = QUALITY_PROFILES["qualified"]["min_sharpness"]
+QUALITY_MAX_ROLL_DEG = QUALITY_PROFILES["qualified"]["max_roll"]
+
+
+@dataclass
+class FaceExtraction:
+    """一个视频的建库结果；vector 为 None 表示没有找到可用人脸。"""
+
+    vector: Optional[np.ndarray] = None
+    frame_time: float = 0.0
+    confidence: float = 0.0
+    sharpness: float = 0.0
+    sampled_frames: int = 0
+    rejected_faces: int = 0
+    note: str = ""
+    quality_tier: str = ""
+
+
+def _face_quality(
+    img_bgr: np.ndarray,
+    bbox: np.ndarray,
+    kps: np.ndarray,
+    confidence: float,
+    profile: str = "qualified",
+) -> Optional[Tuple[float, float]]:
+    """按指定档位检查候选人脸，返回 (质量分, 清晰度)。
+
+    qualified 是优先档（较严格）；usable 是全片都没有优先档时的兜底档。
+    清晰度在统一缩放到 112 像素后计算，避免分辨率不同导致阈值失真。
+    """
+    import cv2
+
+    limits = QUALITY_PROFILES[profile]
+    h, w = img_bgr.shape[:2]
+    if h <= 0 or w <= 0:
+        return None
+    x1, y1, x2, y2 = [float(v) for v in bbox]
+    bw, bh = x2 - x1, y2 - y1
+    if bw < limits["min_side"] or bh < limits["min_side"]:
+        return None
+    if confidence < limits["min_confidence"]:
+        return None
+
+    # 优先档避开明显被画面边缘截断的脸；可用档允许贴边，只要求有交集。
+    margin_x = w * limits["margin_ratio"]
+    margin_y = h * limits["margin_ratio"]
+    if margin_x > 0 and (
+        x1 <= margin_x or y1 <= margin_y or x2 >= w - margin_x or y2 >= h - margin_y
+    ):
+        return None
+    if x2 <= 0 or y2 <= 0 or x1 >= w or y1 >= h:
+        return None
+    ratio = bw / bh if bh > 0 else 0.0
+    if not (limits["aspect_min"] <= ratio <= limits["aspect_max"]):
+        return None
+
+    pts = np.asarray(kps, dtype=np.float32).reshape(-1, 2)
+    if len(pts) < 5 or not np.isfinite(pts).all():
+        return None
+    eye_vec = pts[1] - pts[0]
+    eye_dist = float(np.linalg.norm(eye_vec))
+    if eye_dist < limits["min_eye"]:
+        return None
+
+    import math
+
+    roll = abs(math.degrees(math.atan2(float(eye_vec[1]), float(eye_vec[0]))))
+    if roll > limits["max_roll"]:
+        return None
+
+    # 鼻尖在双眼之间的横向位置：极端侧脸会靠近一侧。
+    if abs(float(eye_vec[0])) < 1.0:
+        return None
+    nose_pos = (float(pts[2, 0]) - float(pts[0, 0])) / float(eye_vec[0])
+    if not (limits["nose_min"] <= nose_pos <= limits["nose_max"]):
+        return None
+
+    # 关键点的纵向比例也能发现严重仰头/低头或关键点异常。
+    eye_mid_y = float((pts[0, 1] + pts[1, 1]) / 2.0)
+    mouth_y = float((pts[3, 1] + pts[4, 1]) / 2.0)
+    nose_eye = (float(pts[2, 1]) - eye_mid_y) / eye_dist
+    mouth_nose = (mouth_y - float(pts[2, 1])) / eye_dist
+    if not (
+        limits["nose_eye_min"] <= nose_eye <= limits["nose_eye_max"]
+        and limits["mouth_nose_min"] <= mouth_nose <= limits["mouth_nose_max"]
+    ):
+        return None
+
+    ix1 = max(0, int(math.floor(x1)))
+    iy1 = max(0, int(math.floor(y1)))
+    ix2 = min(w, int(math.ceil(x2)))
+    iy2 = min(h, int(math.ceil(y2)))
+    crop = img_bgr[iy1:iy2, ix1:ix2]
+    if crop.size == 0:
+        return None
+    if crop.ndim == 3:
+        gray = cv2.cvtColor(crop.astype(np.uint8), cv2.COLOR_BGR2GRAY)
+    else:
+        gray = crop.astype(np.uint8)
+    gray = cv2.resize(gray, (112, 112), interpolation=cv2.INTER_AREA)
+    sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    if sharpness < limits["min_sharpness"]:
+        return None
+
+    area_frac = (bw * bh) / float(max(1, w * h))
+    cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+    center_pen = float(np.hypot((cx - w / 2.0) / (w / 2.0), (cy - h / 2.0) / (h / 2.0)))
+    frontal = max(0.05, 1.0 - abs(nose_pos - 0.5) * 2.0) * max(0.05, 1.0 - roll / 60.0)
+    quality = (
+        float(confidence)
+        * (0.5 + min(area_frac, 0.25))
+        * max(0.05, 1.0 - 0.35 * center_pen)
+        * frontal
+        * min(1.0, sharpness / 80.0)
+    )
+    return quality, sharpness
+
+
+def _iter_sampled_frames_pyav(
+    path: str, sample_fps: float
+) -> Iterator[Tuple[float, np.ndarray]]:
+    """顺序解码，按时间间隔取帧；不是 seek 抽样，因此不会跳过大半段视频。"""
+    import av
+
+    container = av.open(path)
+    try:
+        if not container.streams.video:
+            raise RuntimeError("文件里没有视频流")
+        stream = container.streams.video[0]
+        stream.thread_type = "AUTO"
+        interval = 1.0 / max(0.1, float(sample_fps))
+        nominal_fps = float(stream.average_rate or stream.guessed_rate or 0.0)
+        next_t = 0.0
+        idx = 0
+        for frame in container.decode(stream):
+            ts = frame.time
+            if ts is None:
+                ts = idx / nominal_fps if nominal_fps > 0 else idx * interval
+            idx += 1
+            ts = max(0.0, float(ts))
+            if ts + 1e-6 < next_t:
+                continue
+            arr = frame.to_ndarray(format="bgr24")
+            yield ts, np.ascontiguousarray(arr, dtype=np.float32)
+            next_t = ts + interval
+    finally:
+        container.close()
+
+
+def _iter_sampled_frames_cv(
+    path: str, sample_fps: float
+) -> Iterator[Tuple[float, np.ndarray]]:
+    """PyAV 顺序解码不可用时的 OpenCV 兜底。"""
+    import cv2
+
+    cap = cv2.VideoCapture(path, cv2.CAP_FFMPEG)
+    if not cap.isOpened():
+        cap = cv2.VideoCapture(path)
+    if not cap.isOpened():
+        raise RuntimeError(f"无法打开视频：{path}")
+    interval = 1.0 / max(0.1, float(sample_fps))
+    try:
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        next_t = 0.0
+        idx = 0
+        while True:
+            if not cap.grab():
+                break
+            ts = idx / fps if fps > 0 else idx * interval
+            idx += 1
+            if ts + 1e-6 < next_t:
+                continue
+            ok, frame = cap.retrieve()
+            if not ok or frame is None:
+                continue
+            yield ts, np.ascontiguousarray(frame, dtype=np.float32)
+            next_t = ts + interval
+    finally:
+        cap.release()
+
+
+def _iter_sampled_frames(
+    path: str, sample_fps: float
+) -> Iterator[Tuple[float, np.ndarray]]:
+    yielded = False
+    try:
+        for item in _iter_sampled_frames_pyav(path, sample_fps):
+            yielded = True
+            yield item
+        return
+    except Exception:
+        # 已经读出一部分后出错，宁可让任务记录失败，也不要从头重读造成巨大耗时。
+        if yielded:
+            raise
+    yield from _iter_sampled_frames_cv(path, sample_fps)
+
+
+def _embed_candidate(img_bgr: np.ndarray, kps: np.ndarray) -> Optional[np.ndarray]:
+    vector = extract_batch([(img_bgr, kps)])[0]
+    vector = np.asarray(vector, dtype=np.float32)
+    norm = float(np.linalg.norm(vector))
+    if not np.isfinite(norm) or norm <= 0:
+        return None
+    return vector / norm
+
+
+def first_valid_face(
+    path: str,
+    sample_fps: float = DATABASE_SAMPLE_FPS,
+    should_stop: Optional[Callable[[], bool]] = None,
+    on_progress: Optional[Callable[[int], None]] = None,
+) -> FaceExtraction:
+    """顺序检查视频：优先取第一张合格人脸，找不到时用全片最佳可用脸兜底。
+
+    1. 遇到第一张达到 qualified（优先档）的人脸，立即提取并停止；
+    2. 片尾仍没有优先档时，返回全片质量分最高的 usable（兜底档）人脸；
+    3. 每个视频只返回 1 个归一化特征；连可用脸都没有时 vector 为 None。
+    取消时抛出 InterruptedError。
+    """
+    _load()
+    if _det_sess is None or _rec_sess is None:
+        raise RuntimeError(_load_error or "人脸模型未加载")
+
+    result = FaceExtraction()
+    # (质量分, 清晰度, 关键点, 检测置信度, 时间戳, 帧图像)
+    fallback = None
+    try:
+        for ts, img in _iter_sampled_frames(path, sample_fps):
+            if should_stop and should_stop():
+                raise InterruptedError("已停止建库")
+            result.sampled_frames += 1
+            if on_progress and (result.sampled_frames % 10 == 0):
+                on_progress(result.sampled_frames)
+
+            faces = detect(
+                img, thresh=DATABASE_DETECT_THRESH, sizes=DATABASE_DETECT_SIZES
+            )
+            if not faces:
+                continue
+            best_qualified = None
+            best_usable = None
+            for bbox, kps, score in faces:
+                judged = _face_quality(img, bbox, kps, float(score), "qualified")
+                if judged is not None and (
+                    best_qualified is None or judged[0] > best_qualified[0]
+                ):
+                    best_qualified = (judged[0], judged[1], kps, float(score))
+                judged = _face_quality(img, bbox, kps, float(score), "usable")
+                if judged is not None and (
+                    best_usable is None or judged[0] > best_usable[0]
+                ):
+                    best_usable = (judged[0], judged[1], kps, float(score))
+
+            if best_qualified is not None:
+                vector = _embed_candidate(img, best_qualified[2])
+                if vector is not None:
+                    result.vector = vector
+                    result.frame_time = float(ts)
+                    result.confidence = best_qualified[3]
+                    result.sharpness = best_qualified[1]
+                    result.note = "已找到首个合格人脸"
+                    result.quality_tier = "qualified"
+                    return result
+                result.rejected_faces += 1
+
+            if best_usable is None:
+                if best_qualified is None:
+                    result.rejected_faces += len(faces)
+                continue
+            if fallback is None or best_usable[0] > fallback[0]:
+                fallback = (
+                    best_usable[0],
+                    best_usable[1],
+                    best_usable[2],
+                    best_usable[3],
+                    float(ts),
+                    img,
+                )
+    except InterruptedError:
+        raise
+    except Exception as exc:
+        raise RuntimeError(f"读取视频失败：{exc}") from exc
+
+    # 扫到片尾仍没有优先档：保留全片相对最好的可用脸，而不是把视频丢掉。
+    if fallback is not None:
+        vector = _embed_candidate(fallback[5], fallback[2])
+        if vector is not None:
+            result.vector = vector
+            result.frame_time = fallback[4]
+            result.confidence = fallback[3]
+            result.sharpness = fallback[1]
+            result.quality_tier = "usable"
+            result.note = (
+                f"已检查到片尾，保留第 {fallback[4]:.0f} 秒相对最好的可用人脸"
+                "（未达到优先质量门槛）"
+            )
+            return result
+
+    if result.sampled_frames == 0:
+        result.note = "没有可读取的视频帧"
+    elif result.rejected_faces:
+        result.note = (
+            f"检查 {result.sampled_frames} 帧，发现 {result.rejected_faces} 张候选脸，"
+            "但没有可用人脸"
+        )
+    else:
+        result.note = f"检查 {result.sampled_frames} 帧，未检测到人脸"
+    return result
+
+
 def _probe_duration(path: str) -> float:
     """读取视频时长（秒），失败返回 0。"""
     try:
@@ -884,7 +1251,7 @@ def aggregate_embeddings(vecs: List[np.ndarray]) -> Optional[np.ndarray]:
 
 
 def media_to_embedding(path: str) -> Optional[np.ndarray]:
-    """图片或视频 -> 单个代表特征。检测不到人脸返回 None。"""
+    """图片或视频查询特征；视频恢复原版的多帧聚合，检索比单帧稳定。"""
     if is_video(path):
         return aggregate_embeddings(video_frame_embeddings(path))
     return image_to_embedding(path)

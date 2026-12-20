@@ -113,6 +113,8 @@ def scan_video_folders(
     on_progress: Optional[Callable[[int], None]] = None,
     should_stop: Optional[Callable[[], bool]] = None,
     progress_every: int = 500,
+    max_videos_per_folder: Optional[int] = MAX_VIDEOS_PER_FOLDER,
+    on_error: Optional[Callable[[str, OSError], None]] = None,
 ) -> List[Tuple[str, List[str]]]:
     """返回 [(文件夹路径, 该文件夹下的视频列表)]。
 
@@ -145,13 +147,15 @@ def scan_video_folders(
             videos = _video_files(cur, names)
             if videos:
                 # 命中：收下本目录的所有视频，不再往下找
-                if len(videos) > MAX_VIDEOS_PER_FOLDER:
+                if max_videos_per_folder is not None and len(videos) > max_videos_per_folder:
                     # 视频过多视为素材/缓存目录，整体跳过
                     continue
                 results.append((cur, videos))
             else:
                 stack.extend(subdirs)
-        except OSError:
+        except OSError as exc:
+            if on_error:
+                on_error(cur, exc)
             continue
     if on_progress:
         on_progress(len(results))
@@ -316,12 +320,12 @@ DEFAULT_TOP_K = 3
 
 def search(
     query_vec: np.ndarray,
-    folders: Sequence[str],
+    folders: Sequence[object],
     mat: np.ndarray,
     top_n: int,
     min_sim: float = DEFAULT_MIN_SIM,
     top_k: int = DEFAULT_TOP_K,
-) -> List[Tuple[float, str]]:
+) -> List[Tuple[float, object]]:
     """按余弦相似度降序返回 [(相似度, 文件夹)]，每个文件夹只出现一次。
 
     文件夹得分 = 该文件夹内相似度最高的 top_k 帧的平均值（Top-K 平均）。
@@ -339,12 +343,12 @@ def search(
     sims = mat @ q
 
     # 按文件夹归组
-    grouped: Dict[str, List[float]] = {}
+    grouped: Dict[object, List[float]] = {}
     for folder, s in zip(folders, sims):
         grouped.setdefault(folder, []).append(float(s))
 
     k = max(1, int(top_k))
-    ranked: List[Tuple[float, str]] = []
+    ranked: List[Tuple[float, object]] = []
     for folder, vals in grouped.items():
         vals.sort(reverse=True)
         top = vals[:k]  # 相似度最高的 K 帧
