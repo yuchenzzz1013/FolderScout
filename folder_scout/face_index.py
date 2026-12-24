@@ -115,6 +115,7 @@ def scan_video_folders(
     progress_every: int = 500,
     max_videos_per_folder: Optional[int] = MAX_VIDEOS_PER_FOLDER,
     on_error: Optional[Callable[[str, OSError], None]] = None,
+    stop_at_first_video_folder: bool = True,
 ) -> List[Tuple[str, List[str]]]:
     """返回 [(文件夹路径, 该文件夹下的视频列表)]。
 
@@ -146,12 +147,15 @@ def scan_video_folders(
 
             videos = _video_files(cur, names)
             if videos:
-                # 命中：收下本目录的所有视频，不再往下找
+                # 命中：收下本目录的所有视频；数据库索引会继续递归子目录。
                 if max_videos_per_folder is not None and len(videos) > max_videos_per_folder:
                     # 视频过多视为素材/缓存目录，整体跳过
                     continue
                 results.append((cur, videos))
-            else:
+                if stop_at_first_video_folder:
+                    continue
+            # 数据库索引需要递归：父目录有视频时，子目录里的视频同样要收录和保留。
+            if not videos or not stop_at_first_video_folder:
                 stack.extend(subdirs)
         except OSError as exc:
             if on_error:
@@ -310,7 +314,7 @@ def build_embeddings(
 
 # 低于该余弦相似度的结果视为「不是同一个人」，直接不展示。
 # ArcFace 的分布：同一个人通常 > 0.5，不同的人多在 0.15~0.25。
-DEFAULT_MIN_SIM = 0.25
+DEFAULT_MIN_SIM = 0.6
 
 # 文件夹得分 = 该文件夹相似度最高的 K 帧的平均值。
 # 取 Top-K 而不是全部平均：文件夹里总有些没拍到正脸的帧会把平均拉低，
@@ -355,4 +359,5 @@ def search(
         ranked.append((sum(top) / len(top), folder))
 
     ranked.sort(key=lambda kv: kv[0], reverse=True)
-    return [(s, f) for s, f in ranked if s > min_sim][:top_n]
+    # 阈值采用“达到或超过”语义，与归类任务的 ≥ 阈值保持一致。
+    return [(s, f) for s, f in ranked if s >= min_sim][:top_n]

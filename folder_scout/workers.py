@@ -178,7 +178,7 @@ class FolderClassifyWorker(QThread):
     error = Signal(int, str)
 
     def __init__(
-        self, gen: int, folder: str, db_path: str, threshold: float = 0.5
+        self, gen: int, folder: str, db_path: str, threshold: float = 0.6
     ):
         super().__init__()
         self.gen = gen
@@ -277,6 +277,7 @@ class FolderClassifyWorker(QThread):
                     )
 
                 try:
+                    # 与直接搜索保持一致：每个视频取首个合格人脸，没有时用最佳可用人脸。
                     picked = face_mod.first_valid_face(
                         video_path,
                         should_stop=lambda: self._stop,
@@ -370,6 +371,29 @@ class FolderClassifyWorker(QThread):
             if self._stop:
                 report["stopped"] = True
             self.done.emit(self.gen, report)
+        except Exception as exc:
+            self.error.emit(self.gen, str(exc))
+
+
+class FolderSimilarityWorker(QThread):
+    """检查数据库中各文件夹代表向量，找出可能属于同一个人的文件夹对。"""
+
+    done = Signal(int, float, list)  # generation, threshold, [FolderPairMatch]
+    error = Signal(int, str)
+
+    def __init__(self, gen: int, db_path: str, threshold: float = 0.6):
+        super().__init__()
+        self.gen = gen
+        self.db_path = db_path
+        self.threshold = float(threshold)
+
+    def run(self):
+        try:
+            db = face_database.FaceDatabase(self.db_path)
+            mounted = face_database.discover_mounted_volumes()
+            db.update_mounted_volumes(mounted)
+            pairs = db.find_similar_folder_pairs(mounted, threshold=self.threshold)
+            self.done.emit(self.gen, self.threshold, pairs)
         except Exception as exc:
             self.error.emit(self.gen, str(exc))
 

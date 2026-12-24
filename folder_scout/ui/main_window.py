@@ -7,6 +7,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QButtonGroup,
     QComboBox,
+    QDialog,
     QDoubleSpinBox,
     QFileDialog,
     QFrame,
@@ -35,6 +36,7 @@ from ..workers import (
     FaceDatabaseWorker,
     FaceMatchWorker,
     FolderClassifyWorker,
+    FolderSimilarityWorker,
     KeywordDbSearchWorker,
     WarmupWorker,
 )
@@ -557,6 +559,63 @@ class VolumeBarsWidget(QWidget):
         p.end()
 
 
+class FolderSimilarityDialog(QDialog):
+    """展示数据库内可能属于同一个人的文件夹对。"""
+
+    def __init__(self, threshold: float, pairs, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("可能同人的文件夹")
+        self.resize(980, 560)
+        self.setStyleSheet(STYLE)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(10)
+        count = QLabel(f"相似度 ≥ {threshold:.2f} · 共 {len(pairs)} 对")
+        count.setObjectName("sectionTitle")
+        lay.addWidget(count)
+
+        table = QTableWidget(len(pairs), 3)
+        table.setObjectName("results")
+        table.setHorizontalHeaderLabels(["文件夹 A", "相似度", "文件夹 B"])
+        table.verticalHeader().setVisible(False)
+        table.verticalHeader().setDefaultSectionSize(38)
+        table.setShowGrid(False)
+        table.setWordWrap(False)
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        hdr = table.horizontalHeader()
+        hdr.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        table.setColumnWidth(1, 90)
+        mono = QFont("Consolas")
+        mono.setStyleHint(QFont.StyleHint.Monospace)
+        for row, pair in enumerate(pairs):
+            left_item = QTableWidgetItem(pair.folder_a.path)
+            left_item.setToolTip(pair.folder_a.path)
+            table.setItem(row, 0, left_item)
+            sim_item = QTableWidgetItem(f"{pair.similarity:.3f}")
+            sim_item.setTextAlignment(
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+            )
+            sim_item.setForeground(QColor("#2b6cff"))
+            sim_item.setFont(mono)
+            table.setItem(row, 1, sim_item)
+            right_item = QTableWidgetItem(pair.folder_b.path)
+            right_item.setToolTip(pair.folder_b.path)
+            table.setItem(row, 2, right_item)
+        lay.addWidget(table, 1)
+
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        close_btn = QPushButton("关闭")
+        close_btn.clicked.connect(self.accept)
+        btns.addWidget(close_btn)
+        lay.addLayout(btns)
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -577,6 +636,7 @@ class MainWindow(QMainWindow):
         self.face_matrix = None
         self._face_match_worker = None
         self._folder_classify_worker = None
+        self._similarity_worker = None
         self._db_worker = None
         self._keyword_search_worker = None
         self._warmup_worker = None
@@ -1002,6 +1062,9 @@ class MainWindow(QMainWindow):
         self.db_update_btn.setObjectName("primary")
         self.db_update_btn.clicked.connect(lambda: self.start_database_update(force=False))
         action_row.addWidget(self.db_update_btn)
+        self.db_similar_btn = QPushButton("检查同人文件夹…")
+        self.db_similar_btn.clicked.connect(self.start_folder_similarity_check)
+        action_row.addWidget(self.db_similar_btn)
         self.db_force_btn = QPushButton("重新提取所选磁盘…")
         self.db_force_btn.clicked.connect(self._confirm_force_rebuild)
         action_row.addWidget(self.db_force_btn)
@@ -1956,6 +2019,30 @@ class MainWindow(QMainWindow):
         path = self.query_image_edit.text().strip()
         if not path or self.face_matrix is None or not self._face_snapshot.folder_ids:
             return
+        # 与“按 Top1 归类视频”一致：不把查询媒体所在的源文件夹当作候选项。
+        source_dir = os.path.normcase(os.path.abspath(os.path.dirname(path)))
+        keep_positions = []
+        for idx, fid in enumerate(self._face_snapshot.folder_ids):
+            folder = self._face_snapshot.folders.get(fid)
+            if folder is None:
+                continue
+            if os.path.normcase(os.path.abspath(folder.path)) == source_dir:
+                continue
+            keep_positions.append(idx)
+        if not keep_positions:
+            self.result_table.setRowCount(0)
+            self._apply_result_headers(1)
+            self.result_table.setRowCount(1)
+            item = QTableWidgetItem("没有匹配的文件夹")
+            item.setForeground(QColor("#8e8e93"))
+            self.result_table.setItem(0, 0, item)
+            self._set_result_meta(1, "0 个结果")
+            self.status_label.setText("0 个结果")
+            return
+        candidate_ids = [
+            self._face_snapshot.folder_ids[i] for i in keep_positions
+        ]
+        candidate_matrix = self._face_snapshot.matrix[keep_positions]
         self._gen += 1
         gen = self._gen
         self.status_label.setText("正在比对")
@@ -1965,8 +2052,8 @@ class MainWindow(QMainWindow):
         self._face_match_worker = FaceMatchWorker(
             gen,
             path,
-            self._face_snapshot.folder_ids,
-            self.face_matrix,
+            candidate_ids,
+            candidate_matrix,
             self.topn_spin.value(),
             min_sim=self.min_sim_spin.value(),
         )
@@ -2043,6 +2130,70 @@ class MainWindow(QMainWindow):
         finally:
             self._updating_table = False
 
+    # ---------- 检查数据库中可能同人的文件夹 ----------
+    def start_folder_similarity_check(self):
+        if (
+            self._similarity_worker is not None
+            and self._similarity_worker.isRunning()
+        ):
+            return
+        if self._db_worker is not None and self._db_worker.isRunning():
+            self.status_label.setText("数据库正在更新")
+            return
+        if (
+            self._folder_classify_worker is not None
+            and self._folder_classify_worker.isRunning()
+        ):
+            self.status_label.setText("正在归类视频")
+            return
+        threshold, ok = QInputDialog.getDouble(
+            self, "检查同人文件夹", "最低相似度", 0.6, 0.30, 0.99, 2
+        )
+        if not ok:
+            return
+        self._gen += 1
+        gen = self._gen
+        worker = FolderSimilarityWorker(gen, self._db.path, threshold=threshold)
+        worker.done.connect(self._on_folder_similarity_done)
+        worker.error.connect(self._on_folder_similarity_error)
+        worker.finished.connect(
+            lambda w=worker: self._on_folder_similarity_finished(w)
+        )
+        self._similarity_worker = worker
+        self.db_similar_btn.setEnabled(False)
+        self._set_side_task("检查同人文件夹")
+        self.status_label.setText("正在检查…")
+        worker.start()
+
+    def _on_folder_similarity_finished(self, worker):
+        if self._similarity_worker is worker:
+            self.db_similar_btn.setEnabled(True)
+            if self._active_mode == 2:
+                self._set_side_task("空闲", "#34c759")
+
+    def _on_folder_similarity_error(self, gen: int, msg: str):
+        if gen != self._gen:
+            return
+        self.db_similar_btn.setEnabled(True)
+        self._set_side_task("空闲", "#34c759")
+        self.status_label.setText(f"检查失败：{msg}")
+
+    def _on_folder_similarity_done(self, gen: int, threshold: float, pairs):
+        if gen != self._gen:
+            return
+        self.db_similar_btn.setEnabled(True)
+        self._set_side_task("空闲", "#34c759")
+        self.status_label.setText(f"找到 {len(pairs)} 对相似文件夹")
+        if not pairs:
+            QMessageBox.information(
+                self,
+                "检查同人文件夹",
+                f"没有相似度 ≥ {threshold:.2f} 的文件夹对",
+            )
+            return
+        dialog = FolderSimilarityDialog(threshold, pairs, self)
+        dialog.exec()
+
     # ---------- 按 Top1 归类文件夹内的视频 ----------
     def choose_classify_folder(self):
         if (
@@ -2057,7 +2208,7 @@ class MainWindow(QMainWindow):
             self,
             "按 Top1 归类视频",
             "将只扫描此文件夹直接包含的 MP4。\n"
-            "相似度 ≥ 0.5 的视频会移动到以 Top1 命名的子文件夹；"
+            "相似度 ≥ 0.6 的视频会移动到以 Top1 命名的子文件夹；"
             "低于阈值、未识别或失败的文件留在原处，同名文件自动改名。\n\n"
             f"{folder}\n\n开始执行吗？",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
@@ -2077,7 +2228,7 @@ class MainWindow(QMainWindow):
         self._gen += 1
         gen = self._gen
         self._active_mode = 1
-        worker = FolderClassifyWorker(gen, folder, self._db.path, threshold=0.5)
+        worker = FolderClassifyWorker(gen, folder, self._db.path, threshold=0.6)
         worker.progress.connect(
             lambda cur, total, stage, g=gen: self._on_folder_classify_progress(
                 g, cur, total, stage
@@ -2455,6 +2606,11 @@ class MainWindow(QMainWindow):
         ):
             self._folder_classify_worker.stop()
             self._folder_classify_worker.wait(15000)
+        if (
+            self._similarity_worker is not None
+            and self._similarity_worker.isRunning()
+        ):
+            self._similarity_worker.wait(15000)
         for w in (
             self._keyword_search_worker,
             self._warmup_worker,

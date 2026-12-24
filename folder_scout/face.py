@@ -1251,7 +1251,7 @@ def aggregate_embeddings(vecs: List[np.ndarray]) -> Optional[np.ndarray]:
 
 
 def media_to_embedding(path: str) -> Optional[np.ndarray]:
-    """图片或视频查询特征；视频恢复原版的多帧聚合，检索比单帧稳定。"""
+    """查询视频与归类任务一致：取首个合格人脸，没有时用最佳可用人脸。"""
     if is_video(path):
-        return aggregate_embeddings(video_frame_embeddings(path))
+        return first_valid_face(path).vector
     return image_to_embedding(path)

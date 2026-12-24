@@ -29,7 +29,7 @@ from . import face_index as _face_index
 from .scanner import list_drives, scan_folders
 
 DB_FILENAME = "face_database.sqlite3"
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 # 2 = 「优先合格 + 可用兜底」两档规则。旧库里被严格规则判为 no_face 的视频
 # 在下一次增量更新时会自动重试；已入库的 ready 视频不受影响。
 EXTRACTION_RULE_VERSION = 2
@@ -57,6 +57,15 @@ def is_excluded_search_path(rel_path: str) -> bool:
     """路径中任意一级目录名为“其他”时返回 True（整个子树不参与搜索）。"""
     parts = str(rel_path or "").replace("/", "\\").split("\\")
     return any(part.strip() in EXCLUDED_SEARCH_FOLDER_NAMES for part in parts if part)
+
+
+def _path_is_protected(path: str, protected_paths: Sequence[str]) -> bool:
+    norm = os.path.normcase(os.path.abspath(path))
+    for item in protected_paths:
+        base = os.path.normcase(os.path.abspath(item)).rstrip("\\/")
+        if norm == base or norm.startswith(base + os.sep):
+            return True
+    return False
 
 
 def cache_dir() -> str:
@@ -282,6 +291,13 @@ class KeywordFolderRow:
 
 
 @dataclass(frozen=True)
+class FolderPairMatch:
+    similarity: float
+    folder_a: FolderRow
+    folder_b: FolderRow
+
+
+@dataclass(frozen=True)
 class DatabaseStats:
     folder_count: int = 0
     ready_folders: int = 0
@@ -390,7 +406,7 @@ class FaceDatabase:
                 conn.execute("PRAGMA synchronous = NORMAL")
                 conn.execute("PRAGMA foreign_keys = ON")
                 version = int(conn.execute("PRAGMA user_version").fetchone()[0])
-                if version not in (0, 1, 2, 3, 4, 5, SCHEMA_VERSION):
+                if version not in (0, 1, 2, 3, 4, 5, 6, SCHEMA_VERSION):
                     raise RuntimeError(
                         f"人脸数据库版本 {version} 与当前程序要求的版本 {SCHEMA_VERSION} 不兼容"
                     )
@@ -398,7 +414,7 @@ class FaceDatabase:
                     self._create_schema(conn)
                     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                     conn.commit()
-                elif version in (1, 2, 3, 4, 5):
+                elif version in (1, 2, 3, 4, 5, 6):
                     if version == 1:
                         # v1 的 videos 没有规则版本。先全部视为规则 1，只自动重试
                         # status=no_face 的旧记录；已有向量不会因为升级失效。
@@ -433,6 +449,16 @@ class FaceDatabase:
                         # v5/v6：名为“其他”或“集合”的文件夹及其子目录不写入数据库。
                         # 旧库里的相关记录在这里清理；只删数据库记录，不动磁盘文件。
                         self._purge_excluded_folders(conn)
+                    if version <= 6:
+                        # v7：旧库里的人脸文件夹先写入关键词索引，修复此前因扫描错误
+                        # 导致关键词表一直停留在旧种子、文本搜索不到的问题。
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO keyword_folders
+                                (volume_id, rel_path, name, updated_at)
+                            SELECT volume_id, rel_path, name, last_updated_at FROM folders
+                            """
+                        )
                     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                     conn.commit()
             finally:
@@ -631,6 +657,9 @@ class FaceDatabase:
         volume_id: int,
         rel_paths: Iterable[str],
         updated_at: Optional[str] = None,
+        prune: bool = True,
+        root: Optional[str] = None,
+        protected_paths: Optional[Sequence[str]] = None,
     ) -> int:
         """完整扫描成功后，用本次结果替换这块磁盘的关键词索引。"""
         now = updated_at or _now_iso()
@@ -640,22 +669,31 @@ class FaceDatabase:
                 "SELECT label FROM volumes WHERE id=?", (volume_id,)
             ).fetchone()
             label = (label_row["label"] if label_row else "") or "根目录"
-            conn.execute("DROP TABLE IF EXISTS temp.seen_keyword_folders")
-            conn.execute(
-                "CREATE TEMP TABLE seen_keyword_folders (rel_path TEXT PRIMARY KEY)"
-            )
-            conn.executemany(
-                "INSERT OR IGNORE INTO seen_keyword_folders(rel_path) VALUES (?)",
-                [(p,) for p in unique],
-            )
-            conn.execute(
-                """
-                DELETE FROM keyword_folders
-                WHERE volume_id=?
-                  AND rel_path NOT IN (SELECT rel_path FROM seen_keyword_folders)
-                """,
-                (volume_id,),
-            )
+            if prune:
+                seen = set(unique)
+                protected = list(protected_paths or [])
+                stale_rows = conn.execute(
+                    "SELECT id, rel_path FROM keyword_folders WHERE volume_id=?",
+                    (volume_id,),
+                ).fetchall()
+                stale_ids = []
+                for row in stale_rows:
+                    if row["rel_path"] in seen:
+                        continue
+                    if (
+                        root
+                        and protected
+                        and _path_is_protected(
+                            resolve_folder_path(root, row["rel_path"]), protected
+                        )
+                    ):
+                        continue
+                    stale_ids.append(int(row["id"]))
+                if stale_ids:
+                    conn.executemany(
+                        "DELETE FROM keyword_folders WHERE id=?",
+                        [(row_id,) for row_id in stale_ids],
+                    )
             rows = []
             for rel in unique:
                 name = os.path.basename(rel.replace("/", "\\").rstrip("\\")) or label
@@ -669,7 +707,6 @@ class FaceDatabase:
                 """,
                 rows,
             )
-            conn.execute("DROP TABLE IF EXISTS temp.seen_keyword_folders")
             return len(unique)
 
     def keyword_index(
@@ -689,6 +726,11 @@ class FaceDatabase:
             info = mounted.get(row["volume_key"])
             online = info is not None
             root = info.root if online else row["mount_point"]
+            path = resolve_folder_path(root, row["rel_path"])
+            # 在线磁盘上已经删除的文件夹不再出现在文本搜索结果中；
+            # 离线磁盘仍用数据库记录保留可搜索性。
+            if online and not os.path.isdir(path):
+                continue
             out.append(
                 KeywordFolderRow(
                     id=int(row["id"]),
@@ -696,7 +738,7 @@ class FaceDatabase:
                     volume_label=row["volume_label"] or "",
                     rel_path=row["rel_path"],
                     name=row["name"],
-                    path=resolve_folder_path(root, row["rel_path"]),
+                    path=path,
                     online=online,
                 )
             )
@@ -727,6 +769,49 @@ class FaceDatabase:
             (float(score), by_object[id(p)])
             for score, p in ranked
             if score > 0 and id(p) in by_object
+        ]
+
+    def find_similar_folder_pairs(
+        self,
+        mounted: Mapping[str, VolumeInfo],
+        threshold: float = 0.6,
+        max_results: int = 1000,
+    ) -> List[FolderPairMatch]:
+        """找出数据库代表向量相似度达到阈值的文件夹对（不包含自己）。"""
+        snapshot = self.face_index(mounted)
+        # 同人检查只比较当前在线且真实存在的文件夹，避免显示磁盘上已删除的旧名称。
+        existing_positions = [
+            idx
+            for idx, fid in enumerate(snapshot.folder_ids)
+            if snapshot.folders[fid].online
+            and os.path.isdir(os.path.abspath(snapshot.folders[fid].path))
+        ]
+        n = len(existing_positions)
+        if n < 2:
+            return []
+        matrix = snapshot.matrix[existing_positions]
+        ids = [snapshot.folder_ids[idx] for idx in existing_positions]
+        found: List[Tuple[float, int, int]] = []
+        block = 256
+        for start in range(0, n - 1, block):
+            end = min(start + block, n - 1)
+            sims = matrix[start:end] @ matrix[start:].T
+            for local_i in range(end - start):
+                tail = sims[local_i, local_i + 1 :]
+                offsets = np.flatnonzero(tail >= threshold)
+                i = start + local_i
+                for offset in offsets:
+                    j = start + local_i + 1 + int(offset)
+                    found.append((float(tail[offset]), i, j))
+        found.sort(key=lambda item: (-item[0], ids[item[1]], ids[item[2]]))
+        limit = max(1, int(max_results))
+        return [
+            FolderPairMatch(
+                similarity=score,
+                folder_a=snapshot.folders[ids[i]],
+                folder_b=snapshot.folders[ids[j]],
+            )
+            for score, i, j in found[:limit]
         ]
 
     # ------------------------------------------------------------ 写入
@@ -939,13 +1024,32 @@ class FaceDatabase:
             cur = conn.execute(f"DELETE FROM videos WHERE id IN ({marks})", ids)
             return int(cur.rowcount)
 
-    def prune_missing_folders(self, volume_id: int, seen_rel_paths: Iterable[str]) -> int:
+    def prune_missing_folders(
+        self,
+        volume_id: int,
+        seen_rel_paths: Iterable[str],
+        root: Optional[str] = None,
+        protected_paths: Optional[Sequence[str]] = None,
+    ) -> int:
         seen = set(seen_rel_paths)
+        protected = list(protected_paths or [])
         with self._connection() as conn:
             rows = conn.execute(
                 "SELECT id, rel_path FROM folders WHERE volume_id=?", (volume_id,)
             ).fetchall()
-            gone = [int(r["id"]) for r in rows if r["rel_path"] not in seen]
+            gone = []
+            for row in rows:
+                if row["rel_path"] in seen:
+                    continue
+                if (
+                    root
+                    and protected
+                    and _path_is_protected(
+                        resolve_folder_path(root, row["rel_path"]), protected
+                    )
+                ):
+                    continue
+                gone.append(int(row["id"]))
             if gone:
                 marks = ",".join("?" for _ in gone)
                 conn.execute(f"DELETE FROM folders WHERE id IN ({marks})", gone)
@@ -1158,7 +1262,12 @@ class FaceDatabase:
             if is_excluded_search_path(row["rel_path"]):
                 continue
             if fid not in folders:
-                folders[fid] = self._folder_from_row(row, mounted)
+                folder_row = self._folder_from_row(row, mounted)
+                # 在线磁盘上已经不存在的目录不再参与搜索/归类；
+                # 离线磁盘无法判断，仍保留数据库记录供离线检索。
+                if folder_row.online and not os.path.isdir(os.path.abspath(folder_row.path)):
+                    continue
+                folders[fid] = folder_row
                 grouped[fid] = {"qualified": [], "usable": []}
             try:
                 vec = np.frombuffer(row["vector"], dtype=np.float32).reshape(-1)
@@ -1249,10 +1358,10 @@ def refresh_keyword_index(
     report.root = root
     report.label = info.label or root
     volume_id = db.upsert_volume(info)
-    scan_errors: List[str] = []
+    scan_errors: List[Tuple[str, str]] = []
 
     def on_error(path: str, exc: OSError) -> None:
-        scan_errors.append(f"{path}: {exc}")
+        scan_errors.append((os.path.abspath(path), str(exc)))
 
     def on_scan_progress(found: int) -> None:
         progress(f"正在更新关键词索引：已发现 {found} 个文件夹")
@@ -1264,6 +1373,7 @@ def refresh_keyword_index(
         should_stop=stoppable,
         progress_every=500,
         on_error=on_error,
+        stop_at_first_file_folder=False,
     )
     report.scan_errors = len(scan_errors)
     if stoppable():
@@ -1277,17 +1387,21 @@ def refresh_keyword_index(
     if not os.path.isdir(root) or still_info.key != info.key:
         raise RuntimeError("扫描期间磁盘已断开或更换，已保留原有关键词记录")
 
-    if scan_errors:
-        report.completed = False
-        report.error = f"{len(scan_errors)} 个目录无法读取，已保留原有关键词记录"
-        return report
-
     rel_paths = [
         rel
         for rel in (relative_path(p, root) for p in paths)
         if not is_excluded_search_path(rel)
     ]
-    report.folder_count = db.replace_keyword_folders(volume_id, rel_paths)
+    # 有目录无法读取时仍写入已发现的文件夹；清理时只保护无法读取目录下的旧记录。
+    protected = [path for path, _ in scan_errors]
+    report.folder_count = db.replace_keyword_folders(
+        volume_id, rel_paths, prune=True, root=root, protected_paths=protected
+    )
+    report.error = (
+        f"{len(scan_errors)} 个目录无法读取，已保留这些目录下的旧关键词记录"
+        if scan_errors
+        else ""
+    )
     progress(f"关键词索引已更新：{report.folder_count} 个文件夹")
     return report
 
@@ -1329,10 +1443,10 @@ def synchronize_root(
     volume_id = db.upsert_volume(info)
     report = UpdateReport(volume_label=info.label or root, root=root)
 
-    scan_errors: List[str] = []
+    scan_errors: List[Tuple[str, str]] = []
 
     def on_scan_error(path: str, exc: OSError) -> None:
-        scan_errors.append(f"{path}: {exc}")
+        scan_errors.append((os.path.abspath(path), str(exc)))
 
     def on_scan_progress(found: int) -> None:
         progress(0, 0, f"正在查找视频文件夹：已发现 {found} 个")
@@ -1345,6 +1459,7 @@ def synchronize_root(
         progress_every=100,
         max_videos_per_folder=None,
         on_error=on_scan_error,
+        stop_at_first_video_folder=False,
     )
     if stoppable():
         report.incomplete = True
@@ -1493,11 +1608,13 @@ def synchronize_root(
         progress(index + 1, total, f"已完成 {index + 1}/{total} 个文件夹")
 
     if not report.incomplete:
-        if not scan_errors:
-            report.folders_removed = db.prune_missing_folders(volume_id, seen_folders)
-        else:
+        protected = [path for path, _ in scan_errors]
+        report.folders_removed = db.prune_missing_folders(
+            volume_id, seen_folders, root=root, protected_paths=protected
+        )
+        if scan_errors:
             report.note = (
-                f"扫描时有 {len(scan_errors)} 个目录无法读取，已保留原有记录，未清理缺失项。"
+                f"扫描时有 {len(scan_errors)} 个目录无法读取，已保留这些目录下的旧记录。"
             )
         db.mark_volume_built(volume_id)
     else:

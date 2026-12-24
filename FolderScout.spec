@@ -3,7 +3,6 @@
 import os
 from PyInstaller.utils.hooks import collect_all
 
-fastembed_datas, fastembed_binaries, fastembed_hidden = collect_all('fastembed')
 onnx_datas, onnx_binaries, onnx_hidden = collect_all('onnxruntime')
 cv_datas, cv_binaries, cv_hidden = collect_all('cv2')
 # PyAV 自带 ffmpeg 动态库（libavcodec 等），用于快速抽帧
@@ -14,11 +13,11 @@ _CV_SKIP = ('cuda', 'aruco', 'barcode', 'ccm', 'gapi', 'java', 'js')
 cv_datas = [d for d in cv_datas if not any(part in d[1].lower() for part in _CV_SKIP)]
 cv_binaries = [b for b in cv_binaries if not any(part in b[1].lower() for part in _CV_SKIP)]
 
-datas = fastembed_datas + onnx_datas + cv_datas + av_datas
-binaries = fastembed_binaries + onnx_binaries + cv_binaries + av_binaries
+datas = onnx_datas + cv_datas + av_datas
+binaries = onnx_binaries + cv_binaries + av_binaries
 hiddenimports = (
     ['rapidfuzz', 'folder_scout']
-    + fastembed_hidden + onnx_hidden + cv_hidden + av_hidden
+    + onnx_hidden + cv_hidden + av_hidden
 )
 
 # ---- CUDA / cuDNN（GPU 推理）----
@@ -46,18 +45,14 @@ for _src_bin, _sub in _nvidia_bin_dirs:
                 (os.path.join(_src_bin, _fn), os.path.join('nvidia', _sub, 'bin'))
             )
 
-# 打包项目根目录的 models/，运行时以 local_files_only 方式离线加载。
-# 只收 fastembed 实际要用的 ONNX 快照：safetensors / pytorch_model.bin 等
-# 原版权重在 ONNX 推理路径上用不到，排除它们可省下约 190MB。
-model_dir = os.path.join(os.getcwd(), 'models')
+# 只打包人脸模型；已经不再使用文本语义模型。
+model_dir = os.path.join(os.getcwd(), 'models', 'face')
 if os.path.isdir(model_dir):
     for dirpath, _dirnames, filenames in os.walk(model_dir):
         rel = os.path.relpath(dirpath, model_dir)
-        dest = 'models' if rel == os.curdir else os.path.join('models', rel)
+        dest = 'models/face' if rel == os.curdir else os.path.join('models/face', rel)
         for fn in filenames:
-            # refs/main 没有扩展名，但它是 huggingface_hub 把 "main" 解析成快照目录的关键，
-            # 必须一起打包，否则 local_files_only 加载会失败。
-            if not (fn.endswith(('.onnx', '.txt', '.json')) or fn == 'main'):
+            if not fn.lower().endswith('.onnx'):
                 continue
             datas.append((os.path.join(dirpath, fn), dest))
 
@@ -71,7 +66,7 @@ a = Analysis(
     hooksconfig={},
     runtime_hooks=[],
     excludes=[
-        'tkinter', 'matplotlib', 'scipy', 'pandas',
+        'tkinter', 'matplotlib', 'scipy', 'pandas', 'fastembed',
         # PySide6 为满足依赖被拉入的无关模块，本程序只用 QtWidgets/QtCore
         'PySide6.QtWebEngineCore', 'PySide6.QtWebEngineWidgets',
         'PySide6.QtWebEngineQuick', 'PySide6.QtWebChannel',

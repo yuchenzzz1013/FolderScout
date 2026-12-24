@@ -23,6 +23,7 @@ def scan_folders(
     should_stop: Optional[Callable[[], bool]] = None,
     progress_every: int = 2000,
     on_error: Optional[Callable[[str, OSError], None]] = None,
+    stop_at_first_file_folder: bool = True,
 ) -> List[str]:
     """扫描 root 下所有目录，只返回「直接包含文件」的目录。
 
@@ -54,9 +55,12 @@ def scan_folders(
             if on_progress and count % progress_every == 0:
                 on_progress(len(paths))
             if has_file:
-                # 命中：收下本目录，不再下探它的子目录
+                # 命中：收下本目录；旧关键词模式默认不再下探，数据库索引则继续递归。
                 paths.append(cur)
-            else:
+                if stop_at_first_file_folder:
+                    continue
+            # 数据库索引需要递归：父目录有文件，不代表子目录里的文件就不用检索。
+            if not has_file or not stop_at_first_file_folder:
                 stack.extend(subdirs)
         except OSError as exc:
             if on_error:
